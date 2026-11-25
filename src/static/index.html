@@ -25,6 +25,12 @@
     .icon { color:var(--accent); font-size:1.8rem }
     input[type=file] { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0,0,0,0) }
     .selected { display:none; margin:14px 0 0; color:var(--muted); font-size:.9rem; overflow-wrap:anywhere }
+    .divider { display:flex; align-items:center; gap:12px; margin:18px 0; color:var(--muted); font-size:.82rem }
+    .divider::before,.divider::after { content:""; flex:1; height:1px; background:var(--line) }
+    .record { margin-top:0; background:#273442; color:var(--text) }
+    .record:hover:not(:disabled) { background:#344657 }
+    .record.recording { background:var(--danger); color:#27100f }
+    .record:disabled { opacity:.48 }
     audio { display:none; width:100%; height:42px; margin-top:14px }
     button { display:flex; width:100%; justify-content:center; align-items:center; gap:9px; margin-top:20px; padding:13px 18px; border:0; border-radius:11px; background:var(--accent); color:#0d201b; font:700 1rem inherit; font-weight:750; cursor:pointer; transition:.18s ease }
     button:hover:not(:disabled) { background:#9af0d5; transform:translateY(-1px) }
@@ -51,6 +57,9 @@
         <span><span class="icon">↑</span><strong>Choisis un fichier audio</strong><span>ou glisse-le ici · WAV, FLAC, OGG, MP3</span></span>
       </label>
       <input id="audioFile" type="file" accept="audio/*,.wav,.flac,.ogg,.mp3">
+      <div class="divider">ou enregistre directement</div>
+      <button class="record" id="recordButton" type="button"><span id="recordIcon">●</span><span id="recordText">Enregistrer ma voix</span></button>
+      <p class="selected" id="recordStatus" aria-live="polite"></p>
       <div class="selected" id="fileName"></div>
       <audio id="preview" controls></audio>
       <button id="transcribe" disabled><span class="spinner"></span><span class="mic">◉</span><span id="buttonText">Transcrire l’audio</span></button>
@@ -65,6 +74,76 @@
     const button = document.querySelector('#transcribe');
     const preview = document.querySelector('#preview');
     let selectedFile = null;
+    let mediaRecorder = null;
+    let recordedChunks = [];
+    let recordingStream = null;
+    const recordButton = document.querySelector('#recordButton');
+
+    // Le navigateur peut enregistrer en WebM/Opus, un format non lu par soundfile.
+    // Convertir le son capturé en WAV PCM côté client garde l'API compatible.
+    async function toWav(blob) {
+      const context = new AudioContext();
+      try {
+        const audio = await context.decodeAudioData(await blob.arrayBuffer());
+        const channels = audio.numberOfChannels;
+        const frames = audio.length;
+        const buffer = new ArrayBuffer(44 + frames * channels * 2);
+        const view = new DataView(buffer);
+        const write = (offset, value) => { for (let i = 0; i < value.length; i++) view.setUint8(offset + i, value.charCodeAt(i)); };
+        write(0, 'RIFF'); view.setUint32(4, 36 + frames * channels * 2, true); write(8, 'WAVE');
+        write(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true);
+        view.setUint16(22, channels, true); view.setUint32(24, audio.sampleRate, true);
+        view.setUint32(28, audio.sampleRate * channels * 2, true); view.setUint16(32, channels * 2, true);
+        view.setUint16(34, 16, true); write(36, 'data'); view.setUint32(40, frames * channels * 2, true);
+        let offset = 44;
+        for (let i = 0; i < frames; i++) for (let channel = 0; channel < channels; channel++) {
+          const sample = Math.max(-1, Math.min(1, audio.getChannelData(channel)[i]));
+          view.setInt16(offset, sample < 0 ? sample * 32768 : sample * 32767, true); offset += 2;
+        }
+        return new File([buffer], 'enregistrement.wav', { type: 'audio/wav' });
+      } finally { await context.close(); }
+    }
+
+    recordButton.addEventListener('click', async () => {
+      const status = document.querySelector('#recordStatus');
+      document.querySelector('#error').style.display = 'none';
+      if (mediaRecorder && mediaRecorder.state === 'recording') {
+        mediaRecorder.stop();
+        recordButton.disabled = true;
+        document.querySelector('#recordText').textContent = 'Préparation de l’audio…';
+        return;
+      }
+      if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+        showError('Ce navigateur ne prend pas en charge l’enregistrement audio.'); return;
+      }
+      try {
+        recordingStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        recordedChunks = [];
+        mediaRecorder = new MediaRecorder(recordingStream);
+        mediaRecorder.addEventListener('dataavailable', event => { if (event.data.size) recordedChunks.push(event.data); });
+        mediaRecorder.addEventListener('stop', async () => {
+          recordingStream.getTracks().forEach(track => track.stop());
+          recordButton.classList.remove('recording');
+          document.querySelector('#recordIcon').textContent = '●';
+          status.style.display = 'block';
+          try {
+            const wav = await toWav(new Blob(recordedChunks, { type: mediaRecorder.mimeType }));
+            status.textContent = 'Enregistrement terminé · transcription en cours';
+            await transcribeFile(wav);
+            status.textContent = 'Enregistrement traité';
+          } catch (error) { showError(error.message || 'Impossible de lire cet enregistrement.'); status.textContent = ''; }
+          finally {
+            recordButton.disabled = false;
+            document.querySelector('#recordText').textContent = 'Enregistrer ma voix';
+          }
+        });
+        mediaRecorder.start();
+        recordButton.classList.add('recording');
+        document.querySelector('#recordIcon').textContent = '■';
+        document.querySelector('#recordText').textContent = 'Arrêter et transcrire';
+        status.textContent = 'Enregistrement en cours…'; status.style.display = 'block';
+      } catch (error) { showError(error.message || 'Accès au micro refusé.'); }
+    });
 
     async function checkHealth() {
       const dot = document.querySelector('#statusDot');
@@ -97,21 +176,21 @@
     for (const event of ['dragenter','dragover']) dropZone.addEventListener(event, e => { e.preventDefault(); dropZone.classList.add('over'); });
     for (const event of ['dragleave','drop']) dropZone.addEventListener(event, e => { e.preventDefault(); dropZone.classList.remove('over'); });
     dropZone.addEventListener('drop', e => setFile(e.dataTransfer.files[0]));
-    button.addEventListener('click', async () => {
-      if (!selectedFile) return;
+    async function transcribeFile(file) {
       button.disabled = true; button.classList.add('busy');
       document.querySelector('#buttonText').textContent = 'Transcription en cours…';
       document.querySelector('#error').style.display = 'none';
       try {
-        const form = new FormData(); form.append('audio', selectedFile);
+        const form = new FormData(); form.append('audio', file);
         const response = await fetch('/stt/transcribe', { method:'POST', body:form });
         const data = await response.json();
         if (!response.ok) throw new Error(data.detail || 'La transcription a échoué.');
         document.querySelector('#transcript').textContent = data.text || '(aucun texte reconnu)';
         document.querySelector('#result').style.display = 'block';
       } catch (error) { showError(error.message); }
-      finally { button.disabled = false; button.classList.remove('busy'); document.querySelector('#buttonText').textContent='Transcrire l’audio'; }
-    });
+      finally { button.disabled = !selectedFile; button.classList.remove('busy'); document.querySelector('#buttonText').textContent='Transcrire l’audio'; }
+    }
+    button.addEventListener('click', () => { if (selectedFile) transcribeFile(selectedFile); });
     checkHealth();
   </script>
 </body>
