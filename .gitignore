@@ -6,3 +6,4 @@ checkpoints/
 manifests/
 *.wav
 venv/
+documents/
