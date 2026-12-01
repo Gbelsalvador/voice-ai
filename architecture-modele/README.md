@@ -96,6 +96,32 @@ audio, predicted_durations = model.infer(tokens, token_lengths)
 
 Cette classe est une base VITS inspirée, pas une reproduction complète de VITS : elle ne calcule pas la recherche d'alignement monotone (MAS), ne contient pas le prédicteur de durée stochastique du papier et n'inclut pas le discriminateur multi-période/échelle dans son `forward`. Les durées fournies servent d'alignement supervisé pour garder la recherche modifiable. Le vocoder compact intégré doit lui aussi être entraîné adversarialement sur les formes d'onde. Le modèle original combine un CVAE, un prior conditionnel, des flows, un alignement monotone et l'apprentissage adversarial de waveform [papier VITS](https://proceedings.mlr.press/v139/kim21f.html). Les architectures du générateur et des discriminateurs HiFi-GAN sont inspirées de [HiFi-GAN](https://arxiv.org/abs/2010.05646). La composition FastSpeech2 + HiFi-GAN est une architecture à deux étapes : FastSpeech2 prédit le Mel et HiFi-GAN le waveform, comme les systèmes TTS acoustique-plus-vocoder décrits dans le [papier FastSpeech 2](https://arxiv.org/abs/2006.04558).
 
+## Comparer les coûts d'inférence
+
+Le script `benchmark.py` profile paramètres, latence moyenne/médiane, débit de tenseurs et mémoire CUDA maximale. Il exécute des formes d'entrée synthétiques pour ces mesures de vitesse. Pour le STT, tu peux aussi donner un manifest de test et des checkpoints contenant leur vocabulaire : le script calcule alors WER et CER sur les mêmes exemples. Sans checkpoint, les poids sont aléatoires et seules les mesures de coût de calcul ont un sens. Le TTS rapporte ici le coût d'inférence, pas une métrique de qualité vocale.
+
+```powershell
+# STT
+python architecture-modele/benchmark.py --task stt --models baseline_ctc deepspeech2 conformer_ctc wav2letter `
+  --input-frames 500 --batch-size 1 --iterations 20 --out architecture-modele/results/stt.json
+
+# STT : ajoute WER/CER calculés sur un jeu de test indépendant
+python architecture-modele/benchmark.py --task stt --models baseline_ctc `
+  --checkpoint baseline_ctc=checkpoints/stt_fr/best.pt --manifest manifests/stt_test.csv `
+  --dim 256 --iterations 20 --out architecture-modele/results/stt_quality.json
+
+# TTS (les modèles autorégressifs sont bornés à 200 trames de sortie)
+python architecture-modele/benchmark.py --task tts --models baseline_tts tacotron2 fastspeech2 transformer_tts fastspeech2_hifigan hifigan vits_core `
+  --text-tokens 40 --output-frames 200 --iterations 10 --out architecture-modele/results/tts.json
+
+# Un checkpoint par modèle, format brut state_dict ou dictionnaire contenant la clé "model"
+python architecture-modele/benchmark.py --task stt --models conformer_ctc deepspeech2 `
+  --checkpoint conformer_ctc=checkpoints/conformer/best.pt `
+  --checkpoint deepspeech2=checkpoints/deepspeech2/best.pt
+```
+
+Chaque lancement écrit un JSON et un CSV. Pour un benchmark équitable, garde le même appareil, batch size, nombre d'itérations, taille d'entrée et paramètres de modèle; lance plusieurs fois et rapporte la médiane. Les checkpoints doivent correspondre à l'architecture, au vocabulaire, aux dimensions (`--dim`, `--layers`, `--n-mels`) et aux conventions acoustiques utilisées. Pour le STT, passe un checkpoint et un manifest tenu à part pour obtenir WER/CER; ne réutilise pas les données d'entraînement comme jeu de test.
+
 ## Limites et comparaisons
 
 Ce sont des implémentations de référence compactes inspirées des familles publiées, pas des reproductions bit-à-bit de chaque article. En particulier, `Tacotron2` n'a pas de convolution d'attention de localisation et prédit une trame par étape; `ConformerCTC` n'ajoute pas d'encodage positionnel relatif; `FastSpeech2` suppose un alignement/durations disponibles pour un apprentissage supervisé utile. Toutes ces décisions sont exposées pour faciliter les modifications et ablations.
