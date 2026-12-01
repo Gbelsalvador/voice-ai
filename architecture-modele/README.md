@@ -12,6 +12,11 @@ Ce dossier fournit des modèles PyTorch indépendants, construits à partir de c
 | TTS | `Tacotron2` | encodeur BiLSTM, attention additive, décodeur autorégressif | mel, stop logits, alignements |
 | TTS | `FastSpeech2` | encodeur/décodeur Transformer, prédicteurs durée/hauteur/énergie | mel, prédictions variance, longueurs mel |
 | TTS | `TransformerTTS` | encodeur Transformer, décodeur causal autorégressif | mel, stop logits, `None` |
+| TTS / vocoder | `HiFiGANGenerator` | upsampling transposé + blocs résiduels | waveform `[B,1,N]` |
+| TTS / vocoder | `MultiPeriodDiscriminator` | discriminateurs périodiques (MPD) | scores et cartes de caractéristiques |
+| TTS / vocoder | `MultiScaleDiscriminator` | discriminateurs multi-échelle (MSD) | scores et cartes de caractéristiques |
+| TTS hybride | `FastSpeech2HiFiGAN` | FastSpeech2 + générateur HiFi-GAN | waveform et sorties acoustiques |
+| TTS end-to-end | `VITSCore` | prior texte, posterior audio, flux affine, prédicteur durée et générateur | waveform et tenseurs de pertes |
 
 ## Utilisation
 
@@ -55,6 +60,41 @@ mel_pred, stop_logits, _ = transformer_tts(tokens, token_lengths, mel_targets)
 ```
 
 Les deux modèles autorégressifs offrent une méthode `generate(tokens, token_lengths, ...)` pour produire des mels sans cibles. Un vocoder reste nécessaire pour convertir ces mels en audio. `Wav2Letter` conserve la résolution temporelle d'entrée; les deux autres encodeurs STT réduisent les trames, et renvoient les longueurs réduites pour CTC.
+
+## HiFi-GAN et architecture hybride
+
+Le vocoder reçoit des mels en `[B, n_mels, frames]` et produit `[B, 1, samples]`. Avec les paramètres par défaut, le facteur d'upsampling est 256 : il faut donc utiliser une représentation Mel avec `hop_length=256`, la même normalisation et les mêmes filtres Mel pendant le prétraitement et la génération.
+
+```python
+from advanced_tts import HiFiGANGenerator, MultiPeriodDiscriminator, MultiScaleDiscriminator
+from advanced_tts import FastSpeech2HiFiGAN
+
+vocoder = HiFiGANGenerator(n_mels=80)
+mpd, msd = MultiPeriodDiscriminator(), MultiScaleDiscriminator()
+# L'audio réel et généré doivent être alignés et de longueur compatible.
+fake_wave = vocoder(mel_batch.transpose(1, 2))
+real_scores = mpd(real_wave)  # répéter aussi avec msd(real_wave)
+fake_scores = mpd(fake_wave)
+```
+
+`discriminator_hinge_loss`, `generator_hinge_loss` et `feature_matching_loss` dans `advanced_tts.py` fournissent les pertes adversariales et de matching de caractéristiques. Il faut entraîner le discriminateur et le générateur avec des étapes d'optimisation distinctes. Le wrapper `FastSpeech2HiFiGAN` assemble les modules, mais ne définit pas à lui seul la stratégie d'entraînement des deux réseaux.
+
+## VITS
+
+`VITSCore` regroupe les composants d'un modèle latent texte-vers-waveform : encodeur de texte, distribution prior conditionnelle, encodeur posterior sur les mels, flux affine, prédicteur de durée et décodeur waveform. L'entraînement attend des durées/alignment par token dont la somme égale `mel_lengths` pour chaque exemple :
+
+```python
+from advanced_tts import VITSCore
+
+model = VITSCore(vocab_size=35, n_mels=80)
+result = model(tokens, token_lengths, mel_targets, mel_lengths, durations)
+fake_wave = result["waveform"]
+# Ajouter les objectifs KL, durée, adversariaux waveform, feature matching et
+# reconstruction spectrale adaptés au protocole choisi.
+audio, predicted_durations = model.infer(tokens, token_lengths)
+```
+
+Cette classe est une base VITS inspirée, pas une reproduction complète de VITS : elle ne calcule pas la recherche d'alignement monotone (MAS), ne contient pas le prédicteur de durée stochastique du papier et n'inclut pas le discriminateur multi-période/échelle dans son `forward`. Les durées fournies servent d'alignement supervisé pour garder la recherche modifiable. Le vocoder compact intégré doit lui aussi être entraîné adversarialement sur les formes d'onde. Le modèle original combine un CVAE, un prior conditionnel, des flows, un alignement monotone et l'apprentissage adversarial de waveform [papier VITS](https://proceedings.mlr.press/v139/kim21f.html). Les architectures du générateur et des discriminateurs HiFi-GAN sont inspirées de [HiFi-GAN](https://arxiv.org/abs/2010.05646). La composition FastSpeech2 + HiFi-GAN est une architecture à deux étapes : FastSpeech2 prédit le Mel et HiFi-GAN le waveform, comme les systèmes TTS acoustique-plus-vocoder décrits dans le [papier FastSpeech 2](https://arxiv.org/abs/2006.04558).
 
 ## Limites et comparaisons
 
