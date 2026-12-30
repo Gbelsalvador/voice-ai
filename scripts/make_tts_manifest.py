@@ -33,7 +33,11 @@ def main():
                     continue
                 audio_id = row[0].strip()
                 text = (row[2] if len(row) > 2 and row[2].strip() else row[1]).strip()
-                audio = speaker / f"{audio_id}.wav"
+                # The corpus keeps recordings under wavs/, while accepting a
+                # flat layout too makes the manifest builder reusable.
+                flat_audio = speaker / f"{audio_id}.wav"
+                nested_audio = speaker / "wavs" / f"{audio_id}.wav"
+                audio = nested_audio if nested_audio.is_file() else flat_audio
                 if text and audio.is_file():
                     writer.writerow({"audio": str(audio), "text": text})
                     count += 1
