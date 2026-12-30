@@ -64,18 +64,24 @@ def main():
     p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--workers", type=int, default=0)
+    p.add_argument("--val-manifest", help="Manifest de validation séparé; recommandé pour les petits corpus")
+    p.add_argument("--cache-dir", default="data/cache/tts", help="Cache des spectrogrammes Mel")
+    p.add_argument("--patience", type=int, default=20, help="Arrêt après ce nombre d'époques sans progrès; 0 désactive")
     args = p.parse_args()
 
     set_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     rows = read_manifest(args.manifest)
-    train_rows, val_rows = split_rows(rows, val_fraction=0.05, seed=args.seed)
+    if args.val_manifest:
+        train_rows, val_rows = rows, read_manifest(args.val_manifest)
+    else:
+        train_rows, val_rows = split_rows(rows, val_fraction=0.1, seed=args.seed)
     vocab = build_vocab((r["text"] for r in train_rows), "tts")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     save_vocab(vocab, out / "vocab.json")
-    train_ds = SpeechDataset(train_rows, vocab, "tts")
-    val_ds = SpeechDataset(val_rows, vocab, "tts")
+    train_ds = SpeechDataset(train_rows, vocab, "tts", cache_dir=args.cache_dir)
+    val_ds = SpeechDataset(val_rows, vocab, "tts", cache_dir=args.cache_dir)
     train_dl = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.workers, collate_fn=collate)
     val_dl = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.workers, collate_fn=collate)
 
@@ -83,6 +89,7 @@ def main():
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-6)
     best_val = float("inf")
     history = []
+    stale_epochs = 0
     print(f"Device={device} | train={len(train_ds)} | val={len(val_ds)} | vocab={len(vocab)}")
     for epoch in range(1, args.epochs + 1):
         train_loss = run_epoch(model, train_dl, optimizer, device, True)
@@ -91,6 +98,7 @@ def main():
         print(f"Epoch {epoch:03d}/{args.epochs} | train={train_loss:.4f} | val={val_loss:.4f}")
         if val_loss < best_val:
             best_val = val_loss
+            stale_epochs = 0
             torch.save({
                 "model": model.state_dict(),
                 "vocab": vocab,
@@ -100,7 +108,12 @@ def main():
                 "hop_length": 256,
                 "win_length": 1024,
             }, out / "best.pt")
+        else:
+            stale_epochs += 1
         write_json({"history": history, "best_val_loss": best_val}, out / "history.json")
+        if args.patience and stale_epochs >= args.patience:
+            print(f"Arrêt anticipé après {args.patience} époques sans amélioration.")
+            break
     print(f"Meilleur checkpoint : {out / 'best.pt'}")
 
 

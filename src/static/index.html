@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#10151c">
-  <title>Voice AI — Tester le modèle STT</title>
+  <title>Voice AI — Laboratoire vocal</title>
   <style>
     :root { color-scheme: dark; --bg:#10151c; --panel:#19212b; --line:#2b3948; --muted:#9aa9b8; --text:#edf4fa; --accent:#73e0bd; --danger:#ff9188; }
     * { box-sizing:border-box }
@@ -49,8 +49,8 @@
 <body>
   <main>
     <div class="eyebrow">Voice AI · Laboratoire vocal</div>
-    <h1>Teste ton modèle STT</h1>
-    <p class="intro">Dépose un enregistrement et obtiens sa transcription avec ton modèle entraîné.</p>
+    <h1>Laboratoire vocal</h1>
+    <p class="intro">Teste la reconnaissance STT et la synthèse TTS entraînées dans ce projet.</p>
     <section class="card" aria-label="Transcription audio">
       <div class="status"><span class="dot" id="statusDot"></span><span id="statusText">Vérification du modèle…</span></div>
       <label class="drop" id="dropZone" for="audioFile">
@@ -66,6 +66,19 @@
       <div class="error" id="error" role="alert"></div>
       <div class="result" id="result" aria-live="polite"><h2>Transcription</h2><p id="transcript"></p></div>
       <div class="foot">L’audio est traité par l’API locale et n’est pas enregistré.</div>
+    </section>
+    <section class="card" aria-label="Synthèse vocale" style="margin-top:20px">
+      <div class="eyebrow">TTS · Texte vers parole</div>
+      <h2 style="margin:8px 0">Écouter le modèle entraîné</h2>
+      <div class="status"><span class="dot" id="ttsStatusDot"></span><span id="ttsStatusText">Vérification du modèle TTS…</span></div>
+      <form id="ttsForm">
+        <label for="ttsText">Texte à prononcer</label>
+        <textarea id="ttsText" maxlength="500" rows="3" required placeholder="Écris une phrase en tshiluba…" style="display:block;width:100%;margin-top:8px;padding:12px;border:1px solid var(--line);border-radius:10px;background:#111820;color:var(--text);font:inherit;resize:vertical"></textarea>
+        <button id="ttsButton" type="submit" disabled><span class="spinner"></span><span class="mic">◉</span><span id="ttsButtonText">Générer la parole</span></button>
+      </form>
+      <div class="error" id="ttsError" role="alert"></div>
+      <audio id="ttsAudio" controls style="display:none"></audio>
+      <div class="foot">La génération utilise le checkpoint TTS local et renvoie un WAV.</div>
     </section>
   </main>
   <script>
@@ -191,7 +204,40 @@
       finally { button.disabled = !selectedFile; button.classList.remove('busy'); document.querySelector('#buttonText').textContent='Transcrire l’audio'; }
     }
     button.addEventListener('click', () => { if (selectedFile) transcribeFile(selectedFile); });
-    checkHealth();
+    async function checkTtsHealth() {
+      const dot = document.querySelector('#ttsStatusDot');
+      const status = document.querySelector('#ttsStatusText');
+      const button = document.querySelector('#ttsButton');
+      try {
+        const response = await fetch('/health/tts');
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.detail || 'Checkpoint TTS indisponible.');
+        dot.className = 'dot ok';
+        status.textContent = `Modèle TTS prêt · ${data.device.toUpperCase()} · ${data.model.split(/[\\/]/).pop()}`;
+        button.disabled = false;
+      } catch (error) {
+        dot.className = 'dot bad'; status.textContent = 'Checkpoint TTS indisponible';
+        document.querySelector('#ttsError').textContent = error.message;
+        document.querySelector('#ttsError').style.display = 'block';
+      }
+    }
+    document.querySelector('#ttsForm').addEventListener('submit', async event => {
+      event.preventDefault();
+      const button = document.querySelector('#ttsButton');
+      const errorBox = document.querySelector('#ttsError');
+      const audio = document.querySelector('#ttsAudio');
+      button.disabled = true; button.classList.add('busy'); errorBox.style.display = 'none';
+      document.querySelector('#ttsButtonText').textContent = 'Génération en cours…';
+      try {
+        const form = new FormData(); form.append('text', document.querySelector('#ttsText').value);
+        const response = await fetch('/tts/synthesize', { method:'POST', body:form });
+        if (!response.ok) { const data = await response.json(); throw new Error(data.detail || 'La synthèse a échoué.'); }
+        if (audio.src) URL.revokeObjectURL(audio.src);
+        audio.src = URL.createObjectURL(await response.blob()); audio.style.display = 'block'; audio.load();
+      } catch (error) { errorBox.textContent = error.message; errorBox.style.display = 'block'; }
+      finally { button.disabled = false; button.classList.remove('busy'); document.querySelector('#ttsButtonText').textContent = 'Générer la parole'; }
+    });
+    checkHealth(); checkTtsHealth();
   </script>
 </body>
 </html>
