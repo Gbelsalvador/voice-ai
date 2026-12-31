@@ -42,7 +42,8 @@ def main():
 
     with torch.inference_mode():
         mel_log, _ = model.generate(text, text_len, max_steps=args.max_frames)
-        waveform = vocoder(mel_log).squeeze(0).squeeze(0).cpu().numpy()
+        # TTS returns [batch, frames, mel bands], while the vocoder takes [batch, mel bands, frames].
+        waveform = vocoder(mel_log.transpose(1, 2)).squeeze(0).squeeze(0).cpu().numpy()
     peak = float(abs(waveform).max()) if waveform.size else 0.0
     if peak > 0:
         waveform = 0.95 * waveform / peak

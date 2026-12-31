@@ -158,7 +158,8 @@ def synthesize(text: str = Form(...)):
         lengths = torch.tensor([len(ids)], dtype=torch.long, device=DEVICE)
         with torch.inference_mode():
             mel_log, _ = tts_model.generate(tokens, lengths, max_steps=min(1200, max(160, len(ids) * 18)))
-            waveform = tts_vocoder(mel_log).squeeze(0).squeeze(0).cpu().numpy()
+            # TTSModel returns [batch, frames, mel bands]; vocoder takes [batch, mel bands, frames].
+            waveform = tts_vocoder(mel_log.transpose(1, 2)).squeeze(0).squeeze(0).cpu().numpy()
         sample_rate = tts_checkpoint.get("sample_rate", 22050)
         waveform = np.nan_to_num(waveform)
         peak = float(np.max(np.abs(waveform))) if waveform.size else 0.0
