@@ -15,10 +15,12 @@ from pydantic import BaseModel
 try:  # Supporte `uvicorn src.api:app` et `python src/api.py`.
     from .stt_model import STTModel
     from .tts_model import TTSModel
+    from .vocoder_model import VocoderGenerator
     from .common import encode_text
 except ImportError:  # pragma: no cover - chemin d'exécution directe
     from stt_model import STTModel
     from tts_model import TTSModel
+    from vocoder_model import VocoderGenerator
     from common import encode_text
 
 
@@ -31,6 +33,10 @@ DEFAULT_TTS_CHECKPOINT = ROOT / "checkpoints" / "tts_luba" / "best.pt"
 TTS_CHECKPOINT_PATH = Path(os.getenv("TTS_CHECKPOINT", str(DEFAULT_TTS_CHECKPOINT)))
 if not TTS_CHECKPOINT_PATH.is_absolute():
     TTS_CHECKPOINT_PATH = ROOT / TTS_CHECKPOINT_PATH
+DEFAULT_VOCODER_CHECKPOINT = ROOT / "checkpoints" / "vocoder_luba" / "best.pt"
+TTS_VOCODER_CHECKPOINT_PATH = Path(os.getenv("TTS_VOCODER_CHECKPOINT", str(DEFAULT_VOCODER_CHECKPOINT)))
+if not TTS_VOCODER_CHECKPOINT_PATH.is_absolute():
+    TTS_VOCODER_CHECKPOINT_PATH = ROOT / TTS_VOCODER_CHECKPOINT_PATH
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 app = FastAPI(title="Voice AI API", version="1.0.0")
@@ -77,7 +83,21 @@ def load_tts_model():
     model = TTSModel(len(vocab), n_mels=checkpoint.get("n_mels", 80)).to(DEVICE)
     model.load_state_dict(checkpoint["model"])
     model.eval()
-    return model, vocab, checkpoint
+    if not TTS_VOCODER_CHECKPOINT_PATH.is_file():
+        raise RuntimeError(
+            f"Checkpoint du vocodeur introuvable : {TTS_VOCODER_CHECKPOINT_PATH}. "
+            "EntraÃ®ne-le avec `python src/train_vocoder.py` avant de lancer l'API."
+        )
+    vocoder_checkpoint = torch.load(TTS_VOCODER_CHECKPOINT_PATH, map_location=DEVICE, weights_only=False)
+    vocoder = VocoderGenerator(
+        n_mels=vocoder_checkpoint.get("n_mels", checkpoint.get("n_mels", 80)),
+        initial_channels=vocoder_checkpoint.get("initial_channels", 128),
+        upsample_rates=tuple(vocoder_checkpoint.get("upsample_rates", (8, 8, 4))),
+        resblock_kernels=tuple(vocoder_checkpoint.get("resblock_kernels", (3, 5, 7))),
+    ).to(DEVICE)
+    vocoder.load_state_dict(vocoder_checkpoint["model"])
+    vocoder.eval()
+    return model, vocab, checkpoint, vocoder
 
 
 try:
@@ -88,10 +108,10 @@ except Exception as exc:
     load_error = str(exc)
 
 try:
-    tts_model, tts_vocab, tts_checkpoint = load_tts_model()
+    tts_model, tts_vocab, tts_checkpoint, tts_vocoder = load_tts_model()
     tts_load_error = None
 except Exception as exc:
-    tts_model, tts_vocab, tts_checkpoint = None, None, None
+    tts_model, tts_vocab, tts_checkpoint, tts_vocoder = None, None, None, None
     tts_load_error = str(exc)
 
 
@@ -118,7 +138,9 @@ def health():
 def tts_health():
     if tts_model is None:
         raise HTTPException(status_code=503, detail=tts_load_error)
-    return TTSHealthResponse(status="ok", model=str(TTS_CHECKPOINT_PATH), device=str(DEVICE))
+    return TTSHealthResponse(
+        status="ok", model=f"{TTS_CHECKPOINT_PATH} + {TTS_VOCODER_CHECKPOINT_PATH}", device=str(DEVICE)
+    )
 
 
 @app.post("/tts/synthesize")
@@ -136,14 +158,8 @@ def synthesize(text: str = Form(...)):
         lengths = torch.tensor([len(ids)], dtype=torch.long, device=DEVICE)
         with torch.inference_mode():
             mel_log, _ = tts_model.generate(tokens, lengths, max_steps=min(1200, max(160, len(ids) * 18)))
-        mel_power = np.maximum(np.exp(np.clip(mel_log[0].cpu().numpy(), -15.0, 5.0)).T, 1e-8)
+            waveform = tts_vocoder(mel_log).squeeze(0).squeeze(0).cpu().numpy()
         sample_rate = tts_checkpoint.get("sample_rate", 22050)
-        waveform = librosa.feature.inverse.mel_to_audio(
-            mel_power, sr=sample_rate, n_fft=tts_checkpoint.get("n_fft", 1024),
-            hop_length=tts_checkpoint.get("hop_length", 256),
-            win_length=tts_checkpoint.get("win_length", 1024), power=2.0,
-            fmin=40, fmax=sample_rate / 2, n_iter=32,
-        )
         waveform = np.nan_to_num(waveform)
         peak = float(np.max(np.abs(waveform))) if waveform.size else 0.0
         if peak:
