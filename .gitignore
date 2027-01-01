@@ -8,3 +8,4 @@ manifests/
 venv/
 documents/
 tts/
+outputs/
