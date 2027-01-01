@@ -73,6 +73,18 @@ def main() -> None:
         predicted_mel, _ = tts.generate(tokens, lengths, max_steps=min(1200, max(160, len(ids) * 18)))
         tts_audio = vocoder(predicted_mel.transpose(1, 2)).squeeze().cpu().numpy()
 
+    pred = predicted_mel.squeeze(0).cpu().numpy()
+    print(
+        "Mel réel: "
+        f"min={real_log_mel.min():.3f}, max={real_log_mel.max():.3f}, "
+        f"mean={real_log_mel.mean():.3f}, std={real_log_mel.std():.3f}"
+    )
+    print(
+        "Mel TTS:  "
+        f"min={pred.min():.3f}, max={pred.max():.3f}, "
+        f"mean={pred.mean():.3f}, std={pred.std():.3f}"
+    )
+
     args.output_dir.mkdir(parents=True, exist_ok=True)
     save_audio(args.output_dir / "01_reference.wav", waveform, sample_rate)
     save_audio(args.output_dir / "02_vocoder_real_mel.wav", real_mel_audio[:len(waveform)], sample_rate)
