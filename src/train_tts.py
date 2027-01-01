@@ -25,7 +25,7 @@ def collate(batch):
     return text_batch, text_lengths, mel_batch, mel_lengths
 
 
-def run_epoch(model, loader, optimizer, device, train: bool):
+def run_epoch(model, loader, optimizer, device, train: bool, teacher_forcing_probability: float = 1.0):
     model.train(train)
     total_loss = 0.0
     batches = 0
@@ -35,7 +35,10 @@ def run_epoch(model, loader, optimizer, device, train: bool):
         text_len = text_len.to(device)
         mel_len = mel_len.to(device)
         with torch.set_grad_enabled(train):
-            pred_mel, pred_stop, _ = model(text, text_len, target)
+            pred_mel, pred_stop, _ = model(
+                text, text_len, target,
+                teacher_forcing_probability=teacher_forcing_probability if train else 1.0,
+            )
             steps = target.size(1)
             mask = torch.arange(steps, device=device).unsqueeze(0) < mel_len.unsqueeze(1)
             mel_error = torch.abs(pred_mel - target) * mask.unsqueeze(-1)
@@ -55,19 +58,43 @@ def run_epoch(model, loader, optimizer, device, train: bool):
     return total_loss / max(batches, 1)
 
 
+@torch.inference_mode()
+def free_run_validation(model, dataset, indices, device, max_frames: int) -> float:
+    """Measure mel prediction while the decoder feeds back its own outputs."""
+    model.eval()
+    errors = []
+    for index in indices:
+        target, text, _ = dataset[index]
+        frames = min(len(target), max_frames)
+        tokens = text.unsqueeze(0).to(device)
+        text_lengths = torch.tensor([len(text)], dtype=torch.long, device=device)
+        predicted, _ = model.generate(
+            tokens, text_lengths, max_steps=frames,
+            stop_threshold=1.1, min_steps=frames + 1,
+        )
+        errors.append(F.l1_loss(predicted[0, :frames], target[:frames].to(device)).item())
+    return sum(errors) / max(len(errors), 1)
+
+
 def main():
-    p = argparse.ArgumentParser(description="Entraîner un TTS texte->mel depuis une initialisation aléatoire.")
+    p = argparse.ArgumentParser(description="Entraîner un TTS texte-mel depuis une initialisation aléatoire.")
     p.add_argument("--manifest", required=True, help="CSV avec colonnes audio,text")
-    p.add_argument("--out", default="checkpoints/tts")
+    p.add_argument("--out", default="checkpoints/tts_luba_scheduled")
     p.add_argument("--epochs", type=int, default=100)
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--workers", type=int, default=0)
-    p.add_argument("--val-manifest", help="Manifest de validation séparé; recommandé pour les petits corpus")
-    p.add_argument("--cache-dir", default="data/cache/tts", help="Cache des spectrogrammes Mel")
-    p.add_argument("--patience", type=int, default=20, help="Arrêt après ce nombre d'époques sans progrès; 0 désactive")
+    p.add_argument("--val-manifest", help="Manifest de validation séparé")
+    p.add_argument("--cache-dir", default="data/cache/tts")
+    p.add_argument("--patience", type=int, default=10, help="Nombre de contrôles libres sans progrès; 0 désactive")
+    p.add_argument("--free-run-every", type=int, default=5)
+    p.add_argument("--free-run-samples", type=int, default=3)
+    p.add_argument("--free-run-max-frames", type=int, default=128)
+    p.add_argument("--teacher-forcing-end", type=float, default=0.25)
     args = p.parse_args()
+    if not 0.0 <= args.teacher_forcing_end <= 1.0:
+        p.error("teacher-forcing-end doit être compris entre 0 et 1")
 
     set_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -82,39 +109,73 @@ def main():
     save_vocab(vocab, out / "vocab.json")
     train_ds = SpeechDataset(train_rows, vocab, "tts", cache_dir=args.cache_dir)
     val_ds = SpeechDataset(val_rows, vocab, "tts", cache_dir=args.cache_dir)
-    train_dl = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.workers, collate_fn=collate)
-    val_dl = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.workers, collate_fn=collate)
+    train_dl = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True,
+                          num_workers=args.workers, collate_fn=collate)
+    val_dl = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False,
+                        num_workers=args.workers, collate_fn=collate)
 
     model = TTSModel(len(vocab), n_mels=80).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-6)
-    best_val = float("inf")
+    # Use the same short, fixed validation utterances throughout training.
+    ordered = sorted(range(len(val_ds)), key=lambda i: len(val_ds[i][0]))
+    indices = ordered[:max(1, min(args.free_run_samples, len(ordered)))]
+    best_free_run = float("inf")
     history = []
-    stale_epochs = 0
+    stale_checks = 0
+    checks = 0
     print(f"Device={device} | train={len(train_ds)} | val={len(val_ds)} | vocab={len(vocab)}")
+    print(f"Initialisation aléatoire; scheduled sampling activé; exemples libres={len(indices)}")
+
     for epoch in range(1, args.epochs + 1):
-        train_loss = run_epoch(model, train_dl, optimizer, device, True)
+        progress = (epoch - 1) / max(args.epochs - 1, 1)
+        teacher_forcing = 1.0 - progress * (1.0 - args.teacher_forcing_end)
+        train_loss = run_epoch(model, train_dl, optimizer, device, True, teacher_forcing)
         val_loss = run_epoch(model, val_dl, optimizer, device, False)
-        history.append({"epoch": epoch, "train_loss": train_loss, "val_loss": val_loss})
-        print(f"Epoch {epoch:03d}/{args.epochs} | train={train_loss:.4f} | val={val_loss:.4f}")
-        if val_loss < best_val:
-            best_val = val_loss
-            stale_epochs = 0
-            torch.save({
-                "model": model.state_dict(),
-                "vocab": vocab,
-                "n_mels": 80,
-                "sample_rate": 22050,
-                "n_fft": 1024,
-                "hop_length": 256,
-                "win_length": 1024,
-            }, out / "best.pt")
-        else:
-            stale_epochs += 1
-        write_json({"history": history, "best_val_loss": best_val}, out / "history.json")
-        if args.patience and stale_epochs >= args.patience:
-            print(f"Arrêt anticipé après {args.patience} époques sans amélioration.")
+        record = {
+            "epoch": epoch,
+            "train_loss": train_loss,
+            "teacher_forced_val_loss": val_loss,
+            "teacher_forcing_probability": teacher_forcing,
+        }
+        line = (f"Epoch {epoch:03d}/{args.epochs} | train={train_loss:.4f} "
+                f"| val_teacher={val_loss:.4f} | teacher_forcing={teacher_forcing:.3f}")
+
+        should_check = epoch == 1 or epoch % args.free_run_every == 0 or epoch == args.epochs
+        if should_check:
+            free_run_loss = free_run_validation(
+                model, val_ds, indices, device, args.free_run_max_frames,
+            )
+            record["free_run_val_loss"] = free_run_loss
+            checks += 1
+            line += f" | val_free={free_run_loss:.4f}"
+            if free_run_loss < best_free_run:
+                best_free_run = free_run_loss
+                stale_checks = 0
+                torch.save({
+                    "model": model.state_dict(),
+                    "vocab": vocab,
+                    "n_mels": 80,
+                    "sample_rate": 22050,
+                    "n_fft": 1024,
+                    "hop_length": 256,
+                    "win_length": 1024,
+                    "validation_free_run_loss": best_free_run,
+                    "epoch": epoch,
+                }, out / "best.pt")
+            else:
+                stale_checks += 1
+        history.append(record)
+        print(line)
+        write_json({
+            "history": history,
+            "best_free_run_val_loss": best_free_run,
+            "free_run_validation_indices": indices,
+            "free_run_max_frames": args.free_run_max_frames,
+        }, out / "history.json")
+        if args.patience and should_check and checks > 1 and stale_checks >= args.patience:
+            print(f"Arrêt anticipé après {args.patience} contrôles libres sans progrès.")
             break
-    print(f"Meilleur checkpoint : {out / 'best.pt'}")
+    print(f"Meilleur checkpoint génération libre : {out / 'best.pt'}")
 
 
 if __name__ == "__main__":

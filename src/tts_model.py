@@ -64,7 +64,7 @@ class TTSModel(nn.Module):
         stop = self.stop_projection(joined).squeeze(-1)
         return mel, stop, hidden, attention
 
-    def forward(self, text, text_lengths, target_mels):
+    def forward(self, text, text_lengths, target_mels, teacher_forcing_probability: float = 1.0):
         # target_mels [B, T, n_mels], teacher forcing intégral pendant l'apprentissage.
         enc, hidden = self.encode(text, text_lengths)
         previous = target_mels.new_zeros(target_mels.size(0), self.n_mels)
@@ -74,7 +74,11 @@ class TTSModel(nn.Module):
             mel_outputs.append(mel)
             stop_outputs.append(stop)
             attention_outputs.append(attn)
-            previous = target_mels[:, t]
+            if self.training and teacher_forcing_probability < 1.0:
+                use_target = torch.rand(target_mels.size(0), 1, device=target_mels.device) < teacher_forcing_probability
+                previous = torch.where(use_target, target_mels[:, t], mel.detach())
+            else:
+                previous = target_mels[:, t]
         return torch.stack(mel_outputs, 1), torch.stack(stop_outputs, 1), torch.stack(attention_outputs, 1)
 
     @torch.no_grad()
