@@ -10,11 +10,18 @@ class AdditiveAttention(nn.Module):
         super().__init__()
         self.key = nn.Linear(encoder_dim, attention_dim, bias=False)
         self.query = nn.Linear(decoder_dim, attention_dim, bias=False)
+        self.location_conv = nn.Conv1d(1, 32, kernel_size=31, padding=15, bias=False)
+        self.location_projection = nn.Linear(32, attention_dim, bias=False)
         self.energy = nn.Linear(attention_dim, 1, bias=False)
 
-    def forward(self, encoder_outputs, decoder_state, text_lengths):
+    def forward(self, encoder_outputs, decoder_state, text_lengths, previous_attention):
         # encoder_outputs [B, L, E], decoder_state [B, D]
-        scores = self.energy(torch.tanh(self.key(encoder_outputs) + self.query(decoder_state).unsqueeze(1))).squeeze(-1)
+        location = self.location_conv(previous_attention.unsqueeze(1)).transpose(1, 2)
+        scores = self.energy(torch.tanh(
+            self.key(encoder_outputs)
+            + self.query(decoder_state).unsqueeze(1)
+            + self.location_projection(location)
+        )).squeeze(-1)
         positions = torch.arange(encoder_outputs.size(1), device=encoder_outputs.device).unsqueeze(0)
         mask = positions >= text_lengths.unsqueeze(1)
         scores = scores.masked_fill(mask, -1e9)
@@ -55,9 +62,9 @@ class TTSModel(nn.Module):
         h = torch.tanh(self.init_h(pooled))
         return enc, h
 
-    def decode_step(self, previous_mel, encoder_outputs, text_lengths, hidden):
+    def decode_step(self, previous_mel, encoder_outputs, text_lengths, hidden, previous_attention):
         pre = self.prenet(previous_mel)
-        context, attention = self.attention(encoder_outputs, hidden, text_lengths)
+        context, attention = self.attention(encoder_outputs, hidden, text_lengths, previous_attention)
         hidden = self.decoder_cell(torch.cat([pre, context], dim=-1), hidden)
         joined = torch.cat([hidden, context], dim=-1)
         mel = self.mel_projection(joined)
@@ -68,12 +75,14 @@ class TTSModel(nn.Module):
         # target_mels [B, T, n_mels], teacher forcing intégral pendant l'apprentissage.
         enc, hidden = self.encode(text, text_lengths)
         previous = target_mels.new_zeros(target_mels.size(0), self.n_mels)
+        previous_attention = enc.new_zeros(enc.size(0), enc.size(1))
         mel_outputs, stop_outputs, attention_outputs = [], [], []
         for t in range(target_mels.size(1)):
-            mel, stop, hidden, attn = self.decode_step(previous, enc, text_lengths, hidden)
+            mel, stop, hidden, attn = self.decode_step(previous, enc, text_lengths, hidden, previous_attention)
             mel_outputs.append(mel)
             stop_outputs.append(stop)
             attention_outputs.append(attn)
+            previous_attention = attn
             if self.training and teacher_forcing_probability < 1.0:
                 use_target = torch.rand(target_mels.size(0), 1, device=target_mels.device) < teacher_forcing_probability
                 previous = torch.where(use_target, target_mels[:, t], mel.detach())
@@ -86,12 +95,14 @@ class TTSModel(nn.Module):
         self.eval()
         enc, hidden = self.encode(text, text_lengths)
         previous = enc.new_zeros(enc.size(0), self.n_mels)
+        previous_attention = enc.new_zeros(enc.size(0), enc.size(1))
         outputs, attentions = [], []
         for step in range(max_steps):
-            mel, stop, hidden, attn = self.decode_step(previous, enc, text_lengths, hidden)
+            mel, stop, hidden, attn = self.decode_step(previous, enc, text_lengths, hidden, previous_attention)
             outputs.append(mel)
             attentions.append(attn)
             previous = mel
+            previous_attention = attn
             if step + 1 >= min_steps and torch.sigmoid(stop).item() >= stop_threshold:
                 break
         return torch.stack(outputs, 1), torch.stack(attentions, 1)

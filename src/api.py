@@ -29,7 +29,7 @@ DEFAULT_CHECKPOINT = ROOT / "checkpoints" / "stt_tshiluba" / "best.pt"
 CHECKPOINT_PATH = Path(os.getenv("STT_CHECKPOINT", str(DEFAULT_CHECKPOINT)))
 if not CHECKPOINT_PATH.is_absolute():
     CHECKPOINT_PATH = ROOT / CHECKPOINT_PATH
-DEFAULT_TTS_CHECKPOINT = ROOT / "checkpoints" / "tts_luba" / "best.pt"
+DEFAULT_TTS_CHECKPOINT = ROOT / "checkpoints" / "tts_luba_scheduled" / "best.pt"
 TTS_CHECKPOINT_PATH = Path(os.getenv("TTS_CHECKPOINT", str(DEFAULT_TTS_CHECKPOINT)))
 if not TTS_CHECKPOINT_PATH.is_absolute():
     TTS_CHECKPOINT_PATH = ROOT / TTS_CHECKPOINT_PATH
